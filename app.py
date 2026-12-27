@@ -1,0 +1,238 @@
+"""
+Big Data - Spark Practical Work
+Tests the saved model (best_model) on unseen flight data.
+
+Usage:
+    spark-submit app.py <path to the test data> [--model <path to best_model>]
+
+The path can be a CSV file (also .bz2 or .gz) or a folder with several of them.
+"""
+import argparse
+import sys
+from functools import reduce
+from pathlib import Path
+
+from pyspark.ml import PipelineModel
+from pyspark.ml.evaluation import RegressionEvaluator
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+
+# ---------------------------------------------------------------------------
+# 1. Loading and format validation (same code as in the notebook)
+# ---------------------------------------------------------------------------
+CATEGORICAL = ["UniqueCarrier", "Origin", "Dest"]
+NUMERIC = ["Year", "Month", "DayOfWeek", "CRSDepTime", "CRSElapsedTime",
+           "ArrDelay", "DepDelay", "Distance", "TaxiOut"]
+COLUMNS = NUMERIC + CATEGORICAL
+REQUIRED = ["ArrDelay", "DepDelay"]   # without these there is nothing to evaluate
+
+# Other names used by the US DoT for the same variable
+ALIASES = {"reportingairline": "UniqueCarrier", "opuniquecarrier": "UniqueCarrier"}
+
+# What a valid value looks like. Anything else is counted as "invalid".
+VALID = {
+    "Year": "Year BETWEEN 1987 AND 2100",
+    "Month": "Month BETWEEN 1 AND 12",
+    "DayOfWeek": "DayOfWeek BETWEEN 1 AND 7",
+    "CRSDepTime": "CRSDepTime BETWEEN 0 AND 2400 AND CRSDepTime % 100 < 60",
+    "CRSElapsedTime": "CRSElapsedTime > 0",
+    "ArrDelay": "ArrDelay BETWEEN -1440 AND 5000",
+    "DepDelay": "DepDelay BETWEEN -1440 AND 5000",
+    "Distance": "Distance > 0",
+    "TaxiOut": "TaxiOut >= 0",
+    "UniqueCarrier": "UniqueCarrier RLIKE '[A-Za-z]'",
+    "Origin": "Origin RLIKE '^[A-Za-z0-9]{3}$' AND Origin RLIKE '[A-Za-z]'",
+    "Dest": "Dest RLIKE '^[A-Za-z0-9]{3}$' AND Dest RLIKE '[A-Za-z]'",
+}
+
+
+def list_csv_files(spark, path):
+    """Return every CSV file (plain or compressed) found in a file, folder or pattern."""
+    rows = (spark.read.format("binaryFile")
+            .option("recursiveFileLookup", "true")
+            .load(path).select("path").collect())
+    files = []
+    for r in rows:
+        name = r.path.split("/")[-1].lower()
+        is_data = name.endswith((".csv", ".csv.bz2", ".csv.gz", ".txt")) or "." not in name
+        if is_data and not name.startswith("_"):   # "_SUCCESS" is written by Spark
+            files.append(r.path)
+    return sorted(files)
+
+
+def read_file(spark, file):
+    """Read one file as text and give its columns the standard names."""
+    raw = spark.read.option("header", "true").csv(file)
+
+    # "DEP_DELAY", "depdelay" and "DepDelay" are the same variable
+    standard = {c.lower(): c for c in COLUMNS} | ALIASES
+    found = {}
+    for position, name in enumerate(raw.columns):
+        key = name.strip().lower().replace("_", "").replace(" ", "")
+        if key in standard:
+            found.setdefault(standard[key], position)
+
+    raw = raw.toDF(*[f"c{i}" for i in range(len(raw.columns))])
+    selected = []
+    for c in COLUMNS:
+        if c in found:
+            text = F.trim(F.col(f"c{found[c]}"))
+            value = F.when(~F.upper(text).isin("", "NA", "NULL"), text)
+        else:
+            value = F.lit(None).cast("string")
+        selected.append(value.alias(f"{c}_raw"))
+    missing = [c for c in COLUMNS if c not in found]
+    return raw.select(F.lit(file.split("/")[-1]).alias("file"), *selected), missing
+
+
+def load_flights(spark, path):
+    """Load all the files, whatever their column order, and unify their types."""
+    files = list_csv_files(spark, path)
+    if not files:
+        raise ValueError(f"No CSV files found in '{path}'")
+
+    parts, warnings = [], []
+    for file in files:
+        part, missing = read_file(spark, file)
+        name = file.split("/")[-1]
+        blocking = [c for c in REQUIRED if c in missing]
+        if blocking:
+            raise ValueError(f"{name}: required columns not found: {blocking}")
+        if missing:
+            warnings.append(f"{name}: columns not found, treated as missing: {missing}")
+        parts.append(part)
+    df = reduce(lambda a, b: a.unionByName(b), parts)
+
+    # try_cast returns null for a malformed value instead of stopping the job
+    for c in NUMERIC:
+        text = f"replace({c}_raw, ':', '')" if c == "CRSDepTime" else f"{c}_raw"
+        df = df.withColumn(c, F.expr(f"try_cast({text} AS DOUBLE)"))
+    for c in CATEGORICAL:
+        df = df.withColumn(c, F.col(f"{c}_raw"))
+
+    # A value that is present but not valid becomes null and is marked as invalid
+    for c in COLUMNS:
+        ok = F.coalesce(F.expr(VALID[c]), F.lit(False))
+        df = (df.withColumn(f"{c}_bad", F.col(f"{c}_raw").isNotNull() & ~ok)
+                .withColumn(c, F.when(ok, F.col(c))))
+    return df.drop(*[f"{c}_raw" for c in COLUMNS]), warnings
+
+
+def format_report(df):
+    """Per file: rows, % of missing values and % of invalid values of each column."""
+    pct = lambda cond: F.round(100 * F.avg(cond.cast("double")), 2)
+    return (df.groupBy("file").agg(
+        F.count("*").alias("rows"),
+        *[pct(F.col(c).isNull() & ~F.col(f"{c}_bad")).alias(f"{c}_missing") for c in COLUMNS],
+        *[pct(F.col(f"{c}_bad")).alias(f"{c}_invalid") for c in COLUMNS])
+        .orderBy("file").collect())
+
+
+def print_format_report(report):
+    for r in report:
+        print(f"\n{r['file']}: {r['rows']:,} rows")
+        print(f"  {'column':<16}{'% missing':>10}{'% invalid':>11}")
+        for c in COLUMNS:
+            missing, invalid = r[f"{c}_missing"], r[f"{c}_invalid"]
+            flag = "  <-- check the format" if invalid > 1 else (
+                   "  <-- no data" if missing == 100 else "")
+            print(f"  {c:<16}{missing:>10}{invalid:>11}{flag}")
+
+
+# ---------------------------------------------------------------------------
+# 2. Evaluation
+# ---------------------------------------------------------------------------
+def metrics(df, prediction):
+    """RMSE, MAE and R2 of a prediction column."""
+    return {m: RegressionEvaluator(labelCol="label", predictionCol=prediction,
+                                   metricName=m).evaluate(df)
+            for m in ("rmse", "mae", "r2")}
+
+
+def evaluate(predictions):
+    print("\n=== Sample of predictions ===")
+    (predictions.select("UniqueCarrier", "Origin", "Dest", "DepDelay",
+                        F.col("label").alias("ArrDelay"),
+                        F.round("prediction", 1).alias("prediction"))
+     .show(10, truncate=False))
+
+    print("=== Global performance (minutes) ===")
+    print(f"{'':<28}{'RMSE':>9}{'MAE':>9}{'R2':>9}")
+    for name, column in [("best_model", "prediction"),
+                         ("Baseline (= DepDelay)", "DepDelay")]:
+        m = metrics(predictions, column)
+        print(f"{name:<28}{m['rmse']:>9.3f}{m['mae']:>9.3f}{m['r2']:>9.3f}")
+
+    error = F.col("prediction") - F.col("label")
+    summary = [F.count("*").alias("flights"),
+               F.round(F.sqrt(F.avg(error * error)), 2).alias("RMSE"),
+               F.round(F.avg(F.abs(error)), 2).alias("MAE"),
+               F.round(F.avg(error), 2).alias("mean_error"),
+               F.round(100 * F.avg((F.abs(error) <= 15).cast("double")), 1)
+                .alias("pct_within_15_min")]
+
+    print("\n=== Performance by real arrival delay ===")
+    group = (F.when(F.col("label") <= 0, "1. on time or early")
+             .when(F.col("label") <= 15, "2. 1-15 min")
+             .when(F.col("label") <= 60, "3. 16-60 min")
+             .when(F.col("label") <= 180, "4. 61-180 min")
+             .otherwise("5. more than 180 min"))
+    predictions.groupBy(group.alias("delay")).agg(*summary).orderBy("delay").show(truncate=False)
+
+    print("=== Performance by year ===")
+    predictions.groupBy(F.col("Year").cast("int").alias("Year")).agg(*summary).orderBy("Year").show()
+
+
+# ---------------------------------------------------------------------------
+# 3. Main program
+# ---------------------------------------------------------------------------
+def run(spark, data_path, model_path):
+    print(f"\n=== Loading test data: {data_path} ===")
+    flights, warnings = load_flights(spark, data_path)
+    for w in warnings:
+        print(f"WARNING: {w}")
+
+    print("\n=== Format validation ===")
+    report = format_report(flights)
+    print_format_report(report)
+    total = sum(r["rows"] for r in report)
+
+    print(f"\n=== Loading model: {model_path} ===")
+    model = PipelineModel.load(model_path)
+
+    # The pipeline does all the processing, including removing the flights
+    # without ArrDelay (cancelled or diverted), which cannot be evaluated
+    # Only the columns needed are kept, to use less memory with many years
+    predictions = (model.transform(flights)
+                   .select("Year", "UniqueCarrier", "Origin", "Dest",
+                           "DepDelay", "label", "prediction")
+                   .cache())
+    used = predictions.count()
+    print(f"Flights read: {total:,} | evaluated: {used:,} | "
+          f"without a valid ArrDelay/DepDelay: {total - used:,}")
+    if used == 0:
+        raise ValueError("There are no flights with ArrDelay and DepDelay to evaluate")
+    evaluate(predictions)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Test best_model on unseen flight data")
+    parser.add_argument("data_path", help="CSV file or folder with the test data")
+    parser.add_argument("--model", default=(Path(__file__).resolve().parent / "best_model").as_posix(),
+                        help="path to the model (default: best_model, next to app.py)")
+    args = parser.parse_args()
+
+    spark = SparkSession.builder.appName("FlightDelayTest").getOrCreate()
+    spark.sparkContext.setLogLevel("OFF")
+    try:
+        run(spark, args.data_path, args.model)
+    except Exception as e:
+        # Short message instead of a long Java trace
+        print(f"\nERROR: {str(e).splitlines()[0]}", file=sys.stderr)
+        sys.exit(1)
+    finally:
+        spark.stop()
+
+
+if __name__ == "__main__":
+    main()
