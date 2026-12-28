@@ -14,7 +14,7 @@ from app import COLUMNS, format_report, list_csv_files, load_flights
 
 def compare_headers(spark, path):
     """Files whose columns are not the same as those of the first file."""
-    files = list_csv_files(spark, path)
+    files, _ = list_csv_files(spark, path)
     headers = {f.split("/")[-1]: spark.read.option("header", "true").csv(f).columns
                for f in files}
     print(f"\n=== Columns of the {len(files)} files ===")

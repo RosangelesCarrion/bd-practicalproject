@@ -3,9 +3,9 @@ Big Data - Spark Practical Work
 Tests the saved model (best_model) on unseen flight data.
 
 Usage:
-    spark-submit app.py <path to the test data> [--model <path to best_model>]
+    spark-submit app.py <path to the test data> [--model <path>] [--output <folder>]
 
-The path can be a CSV file (also .bz2 or .gz) or a folder with several of them.
+The path can be a CSV file (also .bz2 or .gz), a folder with several of them or a pattern.
 """
 import argparse
 import sys
@@ -21,10 +21,10 @@ from pyspark.sql import functions as F
 # 1. Loading and format validation (same code as in the notebook)
 # ---------------------------------------------------------------------------
 CATEGORICAL = ["UniqueCarrier", "Origin", "Dest"]
-NUMERIC = ["Year", "Month", "DayOfWeek", "CRSDepTime", "CRSElapsedTime",
+NUMERIC = ["Year", "Month", "DayofMonth", "DayOfWeek", "CRSDepTime", "CRSElapsedTime",
            "ArrDelay", "DepDelay", "Distance", "TaxiOut"]
 COLUMNS = NUMERIC + CATEGORICAL
-REQUIRED = ["ArrDelay", "DepDelay"]   # without these there is nothing to evaluate
+REQUIRED = ["DepDelay"]   # without DepDelay a flight cannot be predicted
 
 # Other names used by the US DoT for the same variable
 ALIASES = {"reportingairline": "UniqueCarrier", "opuniquecarrier": "UniqueCarrier"}
@@ -33,6 +33,7 @@ ALIASES = {"reportingairline": "UniqueCarrier", "opuniquecarrier": "UniqueCarrie
 VALID = {
     "Year": "Year BETWEEN 1987 AND 2100",
     "Month": "Month BETWEEN 1 AND 12",
+    "DayofMonth": "DayofMonth BETWEEN 1 AND 31",
     "DayOfWeek": "DayOfWeek BETWEEN 1 AND 7",
     "CRSDepTime": "CRSDepTime BETWEEN 0 AND 2400 AND CRSDepTime % 100 < 60",
     "CRSElapsedTime": "CRSElapsedTime > 0",
@@ -47,17 +48,23 @@ VALID = {
 
 
 def list_csv_files(spark, path):
-    """Return every CSV file (plain or compressed) found in a file, folder or pattern."""
-    rows = (spark.read.format("binaryFile")
-            .option("recursiveFileLookup", "true")
-            .load(path).select("path").collect())
-    files = []
-    for r in rows:
-        name = r.path.split("/")[-1].lower()
-        is_data = name.endswith((".csv", ".csv.bz2", ".csv.gz", ".txt")) or "." not in name
-        if is_data and not name.startswith("_"):   # "_SUCCESS" is written by Spark
-            files.append(r.path)
-    return sorted(files)
+    """Data files (plain or compressed CSV) in a file, folder or pattern: (non-empty, empty)."""
+    hadoop = spark._jvm.org.apache.hadoop.fs
+    pattern = hadoop.Path(path)
+    fs = pattern.getFileSystem(spark._jsc.hadoopConfiguration())
+    matches = fs.globStatus(pattern)
+    if not matches:
+        raise ValueError(f"The path '{path}' does not exist")
+    files, empty = [], []
+    for match in matches:
+        found = fs.listFiles(match.getPath(), True)   # True: also inside subfolders
+        while found.hasNext():
+            status = found.next()
+            name = status.getPath().getName().lower()
+            is_data = name.endswith((".csv", ".csv.bz2", ".csv.gz", ".txt")) or "." not in name
+            if is_data and not name.startswith(("_", ".")):   # "_SUCCESS", ".crc"...
+                (files if status.getLen() > 0 else empty).append(status.getPath().toString())
+    return sorted(files), sorted(empty)
 
 
 def read_file(spark, file):
@@ -87,11 +94,13 @@ def read_file(spark, file):
 
 def load_flights(spark, path):
     """Load all the files, whatever their column order, and unify their types."""
-    files = list_csv_files(spark, path)
+    files, empty = list_csv_files(spark, path)
+    warnings = [f"{f.split('/')[-1]}: the file is empty, skipped" for f in empty]
     if not files:
-        raise ValueError(f"No CSV files found in '{path}'")
+        reason = "all the files are empty" if empty else "no CSV files found"
+        raise ValueError(f"No data in '{path}': {reason}")
 
-    parts, warnings = [], []
+    parts = []
     for file in files:
         part, missing = read_file(spark, file)
         name = file.split("/")[-1]
@@ -131,6 +140,9 @@ def format_report(df):
 def print_format_report(report):
     for r in report:
         print(f"\n{r['file']}: {r['rows']:,} rows")
+        if r["rows"] == 0:
+            print("  only a header, no flights")
+            continue
         print(f"  {'column':<16}{'% missing':>10}{'% invalid':>11}")
         for c in COLUMNS:
             missing, invalid = r[f"{c}_missing"], r[f"{c}_invalid"]
@@ -149,18 +161,20 @@ def metrics(df, prediction):
             for m in ("rmse", "mae", "r2")}
 
 
-def evaluate(predictions):
+def show_sample(predictions):
     print("\n=== Sample of predictions ===")
     (predictions.select("UniqueCarrier", "Origin", "Dest", "DepDelay",
                         F.col("label").alias("ArrDelay"),
                         F.round("prediction", 1).alias("prediction"))
      .show(10, truncate=False))
 
+
+def evaluate(evaluated):
     print("=== Global performance (minutes) ===")
     print(f"{'':<28}{'RMSE':>9}{'MAE':>9}{'R2':>9}")
     for name, column in [("best_model", "prediction"),
                          ("Baseline (= DepDelay)", "DepDelay")]:
-        m = metrics(predictions, column)
+        m = metrics(evaluated, column)
         print(f"{name:<28}{m['rmse']:>9.3f}{m['mae']:>9.3f}{m['r2']:>9.3f}")
 
     error = F.col("prediction") - F.col("label")
@@ -177,16 +191,16 @@ def evaluate(predictions):
              .when(F.col("label") <= 60, "3. 16-60 min")
              .when(F.col("label") <= 180, "4. 61-180 min")
              .otherwise("5. more than 180 min"))
-    predictions.groupBy(group.alias("delay")).agg(*summary).orderBy("delay").show(truncate=False)
+    evaluated.groupBy(group.alias("delay")).agg(*summary).orderBy("delay").show(truncate=False)
 
     print("=== Performance by year ===")
-    predictions.groupBy(F.col("Year").cast("int").alias("Year")).agg(*summary).orderBy("Year").show()
+    evaluated.groupBy(F.col("Year").cast("int").alias("Year")).agg(*summary).orderBy("Year").show()
 
 
 # ---------------------------------------------------------------------------
 # 3. Main program
 # ---------------------------------------------------------------------------
-def run(spark, data_path, model_path):
+def run(spark, data_path, model_path, output_path=None):
     print(f"\n=== Loading test data: {data_path} ===")
     flights, warnings = load_flights(spark, data_path)
     for w in warnings:
@@ -196,36 +210,51 @@ def run(spark, data_path, model_path):
     report = format_report(flights)
     print_format_report(report)
     total = sum(r["rows"] for r in report)
+    if total == 0:
+        raise ValueError("The files only have a header, there are no flights")
 
     print(f"\n=== Loading model: {model_path} ===")
     model = PipelineModel.load(model_path)
 
-    # The pipeline does all the processing, including removing the flights
-    # without ArrDelay (cancelled or diverted), which cannot be evaluated
-    # Only the columns needed are kept, to use less memory with many years
+    # The pipeline predicts every flight that took off (with DepDelay).
+    # ArrDelay is not needed to predict, only to evaluate.
     predictions = (model.transform(flights)
-                   .select("Year", "UniqueCarrier", "Origin", "Dest",
-                           "DepDelay", "label", "prediction")
+                   .select("Year", "Month", "DayofMonth", "UniqueCarrier", "Origin", "Dest",
+                           "CRSDepTime", "DepDelay", "label", "prediction")
                    .cache())
-    used = predictions.count()
-    print(f"Flights read: {total:,} | evaluated: {used:,} | "
-          f"without a valid ArrDelay/DepDelay: {total - used:,}")
-    if used == 0:
-        raise ValueError("There are no flights with ArrDelay and DepDelay to evaluate")
-    evaluate(predictions)
+    predicted = predictions.count()
+    evaluated = predictions.where(F.col("label").isNotNull()).cache()
+    n_evaluated = evaluated.count()
+    print(f"Flights read: {total:,} | predicted: {predicted:,} | "
+          f"evaluated (with ArrDelay): {n_evaluated:,} | "
+          f"not predicted (no DepDelay, e.g. cancelled): {total - predicted:,}")
+    if predicted == 0:
+        raise ValueError("There are no flights with DepDelay to predict")
+
+    show_sample(predictions)
+    if output_path:
+        (predictions.withColumnRenamed("label", "ArrDelay")
+         .write.mode("overwrite").option("header", "true").csv(output_path))
+        print(f"Predictions saved in: {output_path}\n")
+
+    if n_evaluated == 0:
+        print("WARNING: the test data has no ArrDelay values, so the model cannot be evaluated")
+        return
+    evaluate(evaluated)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Test best_model on unseen flight data")
-    parser.add_argument("data_path", help="CSV file or folder with the test data")
+    parser.add_argument("data_path", help="CSV file, folder or pattern with the test data")
     parser.add_argument("--model", default=(Path(__file__).resolve().parent / "best_model").as_posix(),
                         help="path to the model (default: best_model, next to app.py)")
+    parser.add_argument("--output", help="optional folder to save the predictions as CSV")
     args = parser.parse_args()
 
     spark = SparkSession.builder.appName("FlightDelayTest").getOrCreate()
     spark.sparkContext.setLogLevel("OFF")
     try:
-        run(spark, args.data_path, args.model)
+        run(spark, args.data_path, args.model, args.output)
     except Exception as e:
         # Short message instead of a long Java trace
         print(f"\nERROR: {str(e).splitlines()[0]}", file=sys.stderr)
