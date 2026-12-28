@@ -1,0 +1,9 @@
+__pycache__/
+.ipynb_checkpoints/
+
+# Data and Spark files
+*.csv
+*.bz2
+spark-warehouse/
+metastore_db/
+derby.log

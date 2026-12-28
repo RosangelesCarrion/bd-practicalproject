@@ -1,0 +1,2 @@
+# Keep the Spark model files byte for byte (Spark checks them when loading)
+best_model/** -text
