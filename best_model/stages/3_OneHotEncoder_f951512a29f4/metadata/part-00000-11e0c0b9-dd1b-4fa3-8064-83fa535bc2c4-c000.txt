@@ -1,1 +1,0 @@
-{"class":"org.apache.spark.ml.feature.OneHotEncoderModel","timestamp":1798327065069,"sparkVersion":"4.1.1","uid":"OneHotEncoder_f951512a29f4","paramMap":{"inputCols":["UniqueCarrier_idx","Origin_idx","Dest_idx"],"outputCols":["UniqueCarrier_vec","Origin_vec","Dest_vec"]},"defaultParamMap":{"dropLast":true,"handleInvalid":"error","outputCol":"OneHotEncoder_f951512a29f4__output"}}
